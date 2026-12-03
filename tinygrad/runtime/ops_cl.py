@@ -86,11 +86,27 @@ Compiled.pm_encode += PatternMatcher([(UPat.sink(arg=KernelInfo("cl_compute_subm
 class CLAllocator(HostAllocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     if options.host or options.cpu_access: return super()._alloc(size, options)
-    return BufferStorage(int.from_bytes(bytes(mem:=checked(cl.clCreateBuffer, self.dev.context, cl.CL_MEM_READ_WRITE, size, None)), "little"), mem)
+    mem = checked(cl.clCreateBuffer, self.dev.context, cl.CL_MEM_READ_WRITE, size, None)
+    self._cl_handles().add(handle:=int.from_bytes(bytes(mem), "little"))
+    return BufferStorage(handle, mem)
+
+  def _cl_handles(self) -> set[int]:
+    if not hasattr(self, "_cl_mems"): self._cl_mems: set[int] = set()
+    return self._cl_mems
+
+  def _offset(self, buf:int, size:int, offset:int) -> int:
+    # host buffers are plain addresses, but a cl_mem is an opaque handle: adding an offset to it gives an invalid object
+    if buf not in self._cl_handles(): return super()._offset(buf, size, offset)
+    region = cl.cl_buffer_region(origin=offset, size=size)
+    sub = checked(cl.clCreateSubBuffer, ctypes.cast(buf, cl.cl_mem), cl.CL_MEM_READ_WRITE, cl.CL_BUFFER_CREATE_TYPE_REGION, ctypes.byref(region))
+    self._cl_handles().add(handle:=int.from_bytes(bytes(sub), "little"))
+    return handle
 
   @suppress_finalizing
   def _free(self, storage:BufferStorage, options:BufferSpec):
-    if storage.host is None: check(cl.clReleaseMemObject(storage.meta))
+    if storage.host is None:
+      self._cl_handles().discard(storage.buf)
+      check(cl.clReleaseMemObject(storage.meta))
   def _copy(self, fn, name:str, mem:int, host, size:int): # blocking, so the host memory can go
     with cpu_profile(name, f"{self.dev.device}:COPY"): check(fn(self.dev.queue, ctypes.cast(mem, cl.cl_mem), True, 0, size, host, 0, None, None))
   def _copyin(self, dest:int, src:memoryview): self._copy(cl.clEnqueueWriteBuffer, f"TINY -> {self.dev.device}", dest, bytes(src), src.nbytes)
